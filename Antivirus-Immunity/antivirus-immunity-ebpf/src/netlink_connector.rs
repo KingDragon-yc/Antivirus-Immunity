@@ -417,6 +417,7 @@ impl NetlinkConnector {
                     event_type: ProbeType::Execve,
                     exe_unlinked: false,
                     exec_path_truncated: false,
+                    exec_file_id: None,
                     detail: format!("exec: {} ({})", comm, path),
                     cgroup_id,
                     ns_pid: pid,
@@ -441,6 +442,7 @@ impl NetlinkConnector {
                     event_type: ProbeType::Exit,
                     exe_unlinked: false,
                     exec_path_truncated: false,
+                    exec_file_id: None,
                     detail: format!("exit: pid={}", pid),
                     cgroup_id: 0,
                     ns_pid: pid,
@@ -461,6 +463,7 @@ impl NetlinkConnector {
                     path: String::new(),
                     exe_unlinked: false,
                     exec_path_truncated: false,
+                    exec_file_id: None,
                     event_type: ProbeType::CredChange {
                         old_uid: 0,
                         new_uid: uid,

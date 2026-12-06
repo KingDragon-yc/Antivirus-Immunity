@@ -38,6 +38,7 @@ const PATH_LEN: usize = 256;
 const EVENT_EXEC: u32 = 1;
 const EXEC_INODE_UNLINKED: u32 = 1;
 const EXEC_PATH_TRUNCATED: u32 = 2;
+const EXEC_FILE_ID_PRESENT: u32 = 4;
 const EVENT_EXIT: u32 = 2;
 const EVENT_NETWORK_BLOCKED: u32 = 3;
 const EVENT_FILE_BLOCKED: u32 = 4;
@@ -582,7 +583,16 @@ fn parse_wire_event(bytes: &[u8]) -> Result<RawProbeEvent> {
     let exec_flags = if event_type == EVENT_EXEC { arg0 } else { 0 };
     let port = read_u16(bytes, 48)?;
     let reserved = read_u16(bytes, 50)?;
-    let enforced = read_u32(bytes, 324)? != 0;
+    let tail = read_u32(bytes, 324)?;
+    let enforced = tail != 0;
+    let exec_file_id = if exec_flags & EXEC_FILE_ID_PRESENT != 0 {
+        Some(crate::probe::ExecFileId {
+            inode: (u64::from(tail) << 32) | u64::from(read_u32(bytes, 44)?),
+            device: (u32::from(reserved) << 16) | u32::from(port),
+        })
+    } else {
+        None
+    };
     let kernel_comm = read_c_string(&bytes[COMM_OFFSET..COMM_OFFSET + COMM_LEN]);
     let path = read_c_string(&bytes[PATH_OFFSET..PATH_OFFSET + PATH_LEN]);
 
@@ -666,6 +676,7 @@ fn parse_wire_event(bytes: &[u8]) -> Result<RawProbeEvent> {
         path,
         exe_unlinked: exec_flags & EXEC_INODE_UNLINKED != 0,
         exec_path_truncated: exec_flags & EXEC_PATH_TRUNCATED != 0,
+        exec_file_id,
         event_type,
         detail,
         cgroup_id,
@@ -726,7 +737,21 @@ mod tests {
         let truncated = parse_wire_event(&bytes).unwrap();
         assert!(truncated.exec_path_truncated);
         assert!(!truncated.exe_unlinked);
+        bytes[40..44].copy_from_slice(&EXEC_FILE_ID_PRESENT.to_ne_bytes());
+        bytes[44..48].copy_from_slice(&55_u32.to_ne_bytes());
+        bytes[48..50].copy_from_slice(&7_u16.to_ne_bytes());
+        bytes[50..52].copy_from_slice(&2_u16.to_ne_bytes());
+        bytes[324..328].copy_from_slice(&3_u32.to_ne_bytes());
+        assert_eq!(
+            parse_wire_event(&bytes).unwrap().exec_file_id,
+            Some(crate::probe::ExecFileId {
+                inode: (3_u64 << 32) | 55,
+                device: (2_u32 << 16) | 7
+            })
+        );
         bytes[40..44].fill(0);
+        bytes[44..52].fill(0);
+        bytes[324..328].fill(0);
 
         bytes[36..40].copy_from_slice(&EVENT_FILE_BLOCKED.to_ne_bytes());
         bytes[40..44].copy_from_slice(&2_u32.to_ne_bytes());

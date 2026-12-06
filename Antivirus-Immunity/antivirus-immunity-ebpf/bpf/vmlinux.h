@@ -43,6 +43,12 @@ struct mm_struct {
 
 struct inode {
     unsigned int i_nlink;
+    unsigned long i_ino;
+    struct super_block *i_sb;
+} __attribute__((preserve_access_index));
+
+struct super_block {
+    unsigned int s_dev;
 } __attribute__((preserve_access_index));
 
 struct vfsmount;

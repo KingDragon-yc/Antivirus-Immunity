@@ -8,6 +8,7 @@
 #define EVENT_PROCESS_EXIT 2
 #define EXEC_INODE_UNLINKED 1
 #define EXEC_PATH_TRUNCATED 2
+#define EXEC_FILE_ID_PRESENT 4
 #define TASK_COMM_LEN 16
 #define PATH_LEN 256
 #define CORE_STAT_EVENTS_EMITTED 0
@@ -101,10 +102,27 @@ int handle_process_exec(struct trace_event_raw_sched_process_exec *ctx)
     /* A tracepoint filename can be missing or name a descriptor. Inspect the
      * executed inode for deletion independently of the filename spelling. */
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    unsigned int links;
-    if (bpf_core_field_exists(struct inode, i_nlink) &&
-        !BPF_CORE_READ_INTO(&links, task, mm, exe_file, f_inode, i_nlink))
-        event->arg0 = links == 0 ? EXEC_INODE_UNLINKED : 0;
+    struct inode *inode = BPF_CORE_READ(task, mm, exe_file, f_inode);
+    if (inode) {
+        unsigned int links;
+        if (bpf_core_field_exists(struct inode, i_nlink) &&
+            !BPF_CORE_READ_INTO(&links, inode, i_nlink) && links == 0)
+            event->arg0 |= EXEC_INODE_UNLINKED;
+
+        unsigned long ino;
+        unsigned int dev;
+        if (bpf_core_field_exists(struct inode, i_ino) &&
+            bpf_core_field_exists(struct super_block, s_dev) &&
+            !BPF_CORE_READ_INTO(&ino, inode, i_ino) &&
+            !BPF_CORE_READ_INTO(&dev, inode, i_sb, s_dev)) {
+            /* These fields carry protocol/guard data only on other event types. */
+            event->arg1 = (__u32)ino;
+            event->tail_padding = (__u32)((__u64)ino >> 32);
+            event->port = (__u16)dev;
+            event->reserved = (__u16)(dev >> 16);
+            event->arg0 |= EXEC_FILE_ID_PRESENT;
+        }
+    }
     /* sched_process_exec fires only after a successful exec. The data_loc
      * low 16 bits are the filename offset inside the tracepoint record. */
     __u32 filename_offset = ctx->__data_loc_filename & 0xffff;

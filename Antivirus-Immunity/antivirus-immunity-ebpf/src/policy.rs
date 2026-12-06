@@ -170,6 +170,19 @@ fn container_mount_relative_path(path: &str) -> Option<&str> {
     path.get(mount.len() + component.len() - 1..)
 }
 
+fn observed_exec_location(path: &str, container_id: Option<&str>) -> ExecLocation {
+    let container_path = container_id.and_then(|_| container_mount_relative_path(path));
+    match container_path.map(exec_location) {
+        Some(
+            location @ (ExecLocation::Ephemeral
+            | ExecLocation::Writable
+            | ExecLocation::DynamicAlias),
+        ) => location,
+        Some(_) => ExecLocation::Unresolved,
+        None => exec_location(path),
+    }
+}
+
 /// Ancestry entries are rendered as `comm (pid)`.
 fn parent_comm(parent_chain: &[String], ppid: u32) -> Option<&str> {
     let suffix = format!(" ({ppid})");
@@ -326,17 +339,35 @@ impl PolicyEngine {
         container_id: Option<&str>,
         parent_chain: &[String],
     ) -> PolicyVerdict {
-        let host_path = event.path.as_str();
-        let container_path = container_id.and_then(|_| container_mount_relative_path(host_path));
-        let location = match container_path.map(exec_location) {
-            Some(
-                location @ (ExecLocation::Ephemeral
-                | ExecLocation::Writable
-                | ExecLocation::DynamicAlias),
-            ) => location,
-            Some(_) => ExecLocation::Unresolved,
-            None => exec_location(host_path),
-        };
+        let whitelisted = self.whitelist_comms.contains(&event.comm);
+        let mut location = observed_exec_location(&event.path, container_id);
+        #[cfg(target_os = "linux")]
+        let verified = event
+            .exec_file_id
+            .filter(|_| {
+                event.exec_path_truncated
+                    || matches!(location, ExecLocation::Other | ExecLocation::Unresolved)
+                    || (whitelisted && location == ExecLocation::System)
+            })
+            .and_then(|id| crate::procfs::read_matching_exe(event.pid, id))
+            .map(|path| observed_exec_location(&path, container_id));
+        #[cfg(not(target_os = "linux"))]
+        let verified: Option<ExecLocation> = None;
+
+        if let Some(actual) = verified {
+            if matches!(actual, ExecLocation::Ephemeral | ExecLocation::Writable)
+                || location == ExecLocation::System
+            {
+                location = actual;
+            }
+        } else if event.exec_path_truncated {
+            return self.suspicious_exec(format!(
+                "Executable location could not be verified after path truncation: {} ({})",
+                event.comm, event.path
+            ));
+        } else if whitelisted && location == ExecLocation::System && event.exec_file_id.is_some() {
+            location = ExecLocation::Unresolved;
+        }
         if event.exe_unlinked || location == ExecLocation::Ephemeral {
             return self.suspicious_exec(format!(
                 "Fileless or deleted executable: {} ({})",
@@ -360,13 +391,7 @@ impl PolicyEngine {
             ));
         }
 
-        if self.whitelist_comms.contains(&event.comm) {
-            if event.exec_path_truncated {
-                return self.suspicious_exec(format!(
-                    "Trusted process name with a truncated executable path: {} ({})",
-                    event.comm, event.path
-                ));
-            }
+        if whitelisted {
             if location == ExecLocation::System {
                 return PolicyVerdict {
                     action: ResponseAction::Log,
@@ -602,6 +627,7 @@ mod tests {
             event_type: ProbeType::Execve,
             exe_unlinked: false,
             exec_path_truncated: false,
+            exec_file_id: None,
             detail: String::new(),
             cgroup_id: 0,
             ns_pid: 200,
