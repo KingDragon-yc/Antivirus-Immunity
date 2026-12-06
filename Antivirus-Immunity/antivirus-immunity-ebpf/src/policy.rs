@@ -49,8 +49,8 @@ const SYSTEM_EXEC_PREFIXES: &[&str] = &[
     "/snap/",
     "/nix/store/",
 ];
-const WRITABLE_EXEC_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/run/user/", "/run/shm/"];
-const EPHEMERAL_EXEC_PREFIXES: &[&str] = &["/dev/shm/", "/dev/fd/"];
+const WRITABLE_EXEC_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/run/user/"];
+const EPHEMERAL_EXEC_PREFIXES: &[&str] = &["/dev/shm/", "/run/shm/", "/dev/fd/"];
 const WEB_SERVICES: &[&str] = &["nginx", "apache2", "httpd", "lighttpd", "caddy"];
 const SHELL_OR_DOWNLOADER: &[&str] = &[
     "sh", "bash", "dash", "zsh", "ash", "ksh", "busybox", "curl", "wget", "nc", "ncat", "socat",
@@ -133,9 +133,9 @@ fn proc_exec_location(mut components: &[&str]) -> Option<ExecLocation> {
             _ => break,
         }
     }
-    crossed_root.then(|| match absolute_exec_location(components, false) {
-        location @ (ExecLocation::Ephemeral | ExecLocation::Writable) => location,
-        _ => ExecLocation::Unresolved,
+    crossed_root.then(|| match absolute_exec_location(components, true) {
+        ExecLocation::System => ExecLocation::Unresolved,
+        location => location,
     })
 }
 
@@ -361,6 +361,12 @@ impl PolicyEngine {
         }
 
         if self.whitelist_comms.contains(&event.comm) {
+            if event.exec_path_truncated {
+                return self.suspicious_exec(format!(
+                    "Trusted process name with a truncated executable path: {} ({})",
+                    event.comm, event.path
+                ));
+            }
             if location == ExecLocation::System {
                 return PolicyVerdict {
                     action: ResponseAction::Log,
@@ -595,6 +601,7 @@ mod tests {
             path: path.to_string(),
             event_type: ProbeType::Execve,
             exe_unlinked: false,
+            exec_path_truncated: false,
             detail: String::new(),
             cgroup_id: 0,
             ns_pid: 200,
@@ -624,11 +631,15 @@ mod tests {
             "/home/bob/.cache/sshd",
             "./sshd",
             "/usr/../tmp/sshd",
+            "/proc/self/root/home/bob/bin/sshd",
         ] {
             let verdict = judge("server", &exec("sshd", path, 1), &[]);
             assert_eq!(verdict.severity, Severity::High, "{path}");
             assert_eq!(verdict.action, ResponseAction::Monitor, "{path}");
         }
+        let mut shortened = exec("sshd", "/usr/sbin/sshd", 1);
+        shortened.exec_path_truncated = true;
+        assert_eq!(judge("server", &shortened, &[]).severity, Severity::High);
     }
 
     #[test]
@@ -742,6 +753,10 @@ mod tests {
         );
         assert_eq!(
             judge("ai-agent", &exec("x", "/dev/shm/x", 50), &chain).severity,
+            Severity::High
+        );
+        assert_eq!(
+            judge("ai-agent", &exec("x", "/run/shm/x", 50), &chain).severity,
             Severity::High
         );
     }

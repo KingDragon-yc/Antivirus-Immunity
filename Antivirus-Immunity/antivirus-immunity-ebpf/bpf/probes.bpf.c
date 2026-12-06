@@ -6,6 +6,8 @@
 
 #define EVENT_PROCESS_EXEC 1
 #define EVENT_PROCESS_EXIT 2
+#define EXEC_INODE_UNLINKED 1
+#define EXEC_PATH_TRUNCATED 2
 #define TASK_COMM_LEN 16
 #define PATH_LEN 256
 #define CORE_STAT_EVENTS_EMITTED 0
@@ -102,12 +104,14 @@ int handle_process_exec(struct trace_event_raw_sched_process_exec *ctx)
     unsigned int links;
     if (bpf_core_field_exists(struct inode, i_nlink) &&
         !BPF_CORE_READ_INTO(&links, task, mm, exe_file, f_inode, i_nlink))
-        event->arg0 = links == 0;
+        event->arg0 = links == 0 ? EXEC_INODE_UNLINKED : 0;
     /* sched_process_exec fires only after a successful exec. The data_loc
      * low 16 bits are the filename offset inside the tracepoint record. */
     __u32 filename_offset = ctx->__data_loc_filename & 0xffff;
-    bpf_probe_read_kernel_str(event->path, sizeof(event->path),
-                              (const char *)ctx + filename_offset);
+    long path_len = bpf_probe_read_kernel_str(event->path, sizeof(event->path),
+                                              (const char *)ctx + filename_offset);
+    if (path_len >= (long)sizeof(event->path))
+        event->arg0 |= EXEC_PATH_TRUNCATED;
     bpf_ringbuf_submit(event, 0);
     increment_core_stat(CORE_STAT_EVENTS_EMITTED);
     return 0;

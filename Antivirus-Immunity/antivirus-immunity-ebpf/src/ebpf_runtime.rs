@@ -36,6 +36,8 @@ const COMM_LEN: usize = 16;
 const PATH_OFFSET: usize = COMM_OFFSET + COMM_LEN;
 const PATH_LEN: usize = 256;
 const EVENT_EXEC: u32 = 1;
+const EXEC_INODE_UNLINKED: u32 = 1;
+const EXEC_PATH_TRUNCATED: u32 = 2;
 const EVENT_EXIT: u32 = 2;
 const EVENT_NETWORK_BLOCKED: u32 = 3;
 const EVENT_FILE_BLOCKED: u32 = 4;
@@ -577,6 +579,7 @@ fn parse_wire_event(bytes: &[u8]) -> Result<RawProbeEvent> {
     let ns_pid = read_u32(bytes, 32)?;
     let event_type = read_u32(bytes, 36)?;
     let arg0 = read_u32(bytes, 40)?;
+    let exec_flags = if event_type == EVENT_EXEC { arg0 } else { 0 };
     let port = read_u16(bytes, 48)?;
     let reserved = read_u16(bytes, 50)?;
     let enforced = read_u32(bytes, 324)? != 0;
@@ -661,7 +664,8 @@ fn parse_wire_event(bytes: &[u8]) -> Result<RawProbeEvent> {
         ppid,
         comm,
         path,
-        exe_unlinked: matches!(&event_type, ProbeType::Execve) && arg0 != 0,
+        exe_unlinked: exec_flags & EXEC_INODE_UNLINKED != 0,
+        exec_path_truncated: exec_flags & EXEC_PATH_TRUNCATED != 0,
         event_type,
         detail,
         cgroup_id,
@@ -716,8 +720,12 @@ mod tests {
         assert_eq!(event.comm, "bash");
         assert_eq!(event.event_type, ProbeType::Execve);
 
-        bytes[40..44].copy_from_slice(&1_u32.to_ne_bytes());
+        bytes[40..44].copy_from_slice(&EXEC_INODE_UNLINKED.to_ne_bytes());
         assert!(parse_wire_event(&bytes).unwrap().exe_unlinked);
+        bytes[40..44].copy_from_slice(&EXEC_PATH_TRUNCATED.to_ne_bytes());
+        let truncated = parse_wire_event(&bytes).unwrap();
+        assert!(truncated.exec_path_truncated);
+        assert!(!truncated.exe_unlinked);
         bytes[40..44].fill(0);
 
         bytes[36..40].copy_from_slice(&EVENT_FILE_BLOCKED.to_ne_bytes());
