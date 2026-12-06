@@ -96,6 +96,13 @@ int handle_process_exec(struct trace_event_raw_sched_process_exec *ctx)
     }
 
     fill_header(event, EVENT_PROCESS_EXEC);
+    /* A tracepoint filename can be missing or name a descriptor. Inspect the
+     * executed inode for deletion independently of the filename spelling. */
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    unsigned int links;
+    if (bpf_core_field_exists(struct inode, i_nlink) &&
+        !BPF_CORE_READ_INTO(&links, task, mm, exe_file, f_inode, i_nlink))
+        event->arg0 = links == 0;
     /* sched_process_exec fires only after a successful exec. The data_loc
      * low 16 bits are the filename offset inside the tracepoint record. */
     __u32 filename_offset = ctx->__data_loc_filename & 0xffff;

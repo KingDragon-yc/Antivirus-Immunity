@@ -661,6 +661,7 @@ fn parse_wire_event(bytes: &[u8]) -> Result<RawProbeEvent> {
         ppid,
         comm,
         path,
+        exe_unlinked: matches!(&event_type, ProbeType::Execve) && arg0 != 0,
         event_type,
         detail,
         cgroup_id,
@@ -714,6 +715,10 @@ mod tests {
         let event = parse_wire_event(&bytes).unwrap();
         assert_eq!(event.comm, "bash");
         assert_eq!(event.event_type, ProbeType::Execve);
+
+        bytes[40..44].copy_from_slice(&1_u32.to_ne_bytes());
+        assert!(parse_wire_event(&bytes).unwrap().exe_unlinked);
+        bytes[40..44].fill(0);
 
         bytes[36..40].copy_from_slice(&EVENT_FILE_BLOCKED.to_ne_bytes());
         bytes[40..44].copy_from_slice(&2_u32.to_ne_bytes());

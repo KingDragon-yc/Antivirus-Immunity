@@ -30,6 +30,7 @@ pub struct RawProbeEvent {
     pub comm: String,
     pub path: String,
     pub event_type: ProbeType,
+    pub exe_unlinked: bool,
     pub detail: String,
     /// Cgroup ID for container mapping
     pub cgroup_id: u64,
@@ -235,6 +236,7 @@ impl ProbeManager {
                                 comm: comm.clone(),
                                 path: path.clone(),
                                 event_type: ProbeType::Execve,
+                                exe_unlinked: false,
                                 detail: format!("exec: {} ({})", comm, path),
                                 cgroup_id,
                                 ns_pid: pid,
