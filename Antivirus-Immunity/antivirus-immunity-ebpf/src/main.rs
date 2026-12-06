@@ -60,6 +60,11 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Upper bound on processes held in SIGSTOP awaiting an AI verdict.
+const MAX_DEFERRED_REVIEWS: usize = 16;
+/// Bytes of `/proc/<pid>/cmdline` handed to AI Cortex.
+const AI_CMDLINE_BYTES: u64 = 2048;
+
 /// Read a process's start time (field 22 of `/proc/<pid>/stat`, clock ticks
 /// since boot). Used as a PID-reuse fingerprint: if it changes, the PID now
 /// refers to a different process. Thin wrapper over [`procfs::read_starttime`]
@@ -130,6 +135,11 @@ struct Args {
     /// Ollama endpoint
     #[arg(long, default_value = "http://localhost:11434")]
     ai_endpoint: String,
+
+    /// Deferred-blocking budget for one AI verdict in milliseconds; the
+    /// suspended process is resumed when it expires
+    #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u64).range(100..=10_000))]
+    ai_timeout_ms: u64,
 
     /// Whitelist config path (YAML/JSON)
     #[arg(long)]
@@ -419,11 +429,19 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Deferred AI reviews run concurrently with event processing; the loop
+    // only reaps finished ones, so a slow model never stalls the ring buffer.
+    let mut deferred_tasks = tokio::task::JoinSet::new();
+    let ai_timeout = std::time::Duration::from_millis(args.ai_timeout_ms);
+
     while !shutdown.load(std::sync::atomic::Ordering::Acquire) {
         let events = probe_manager.poll_events()?;
 
-        // Collect AI-deferred tasks for this cycle
-        let mut deferred_tasks = Vec::new();
+        while let Some(result) = deferred_tasks.try_join_next() {
+            if let Err(e) = result {
+                eprintln!("    [!] Deferred AI task panicked: {}", e);
+            }
+        }
 
         for event in events {
             metrics.event_processed();
@@ -540,17 +558,18 @@ async fn main() -> anyhow::Result<()> {
                 antivirus_immunity_common::event::ResponseAction::Monitor => {
                     // ── Async Deferred Blocking ──
                     // Suspicious process: suspend it, ask AI, then resume or kill.
-                    // clippy::collapsible_match wants to merge this `if` into the
-                    // surrounding match arm, but the match keys on `verdict.action`
-                    // (an enum) while this `if` keys on a runtime bool — they are
-                    // not collapsible without obscuring intent, so we allow it.
-                    #[allow(clippy::collapsible_match)]
-                    if args.mode == "enforce"
+                    let wants_review = args.mode == "enforce"
                         && matches!(&verdict.severity, Severity::High | Severity::Critical)
                         && matches!(&event.event_type, probe::ProbeType::Execve)
                         && ai_cortex.is_available()
-                        && event.pid > 1
-                    {
+                        && event.pid > 1;
+                    if wants_review && deferred_tasks.len() >= MAX_DEFERRED_REVIEWS {
+                        metrics.ai_skipped();
+                        println!(
+                            "    [!] Deferred review limit ({}) reached; PID {} left running.",
+                            MAX_DEFERRED_REVIEWS, event.pid
+                        );
+                    } else if wants_review {
                         println!(
                             "    [🧠] Deferred blocking PID {}: SIGSTOP → AI analysis...",
                             event.pid
@@ -579,15 +598,35 @@ async fn main() -> anyhow::Result<()> {
                         }
 
                         // Step 2: Build AI context and spawn deferred evaluation.
-                        // `path_verdict` / `yara_matches` are new unified fields
-                        // (see common::ai_cortex::ProcessContext); ebpf has no
-                        // path validator yet so they stay empty.
+                        // The process is stopped, so /proc is stable; read it only
+                        // while the start-time fingerprint still matches. The
+                        // resolved exe also feeds the destructive-action path gate,
+                        // which a relative or traversal exec filename would mislead.
+                        #[cfg(target_os = "linux")]
+                        let (exe, cmdline) =
+                            if proc_start.is_some() && proc_start_time(event.pid) == proc_start {
+                                (
+                                    procfs::read_exe(event.pid),
+                                    procfs::read_cmdline(event.pid, AI_CMDLINE_BYTES),
+                                )
+                            } else {
+                                (String::new(), String::new())
+                            };
+                        #[cfg(not(target_os = "linux"))]
+                        let (exe, cmdline) = (String::new(), String::new());
+
+                        // `path_verdict` / `yara_matches` stay empty: ebpf has no
+                        // path validator or YARA scanner yet.
                         let ctx = antivirus_immunity_common::ai_cortex::ProcessContext {
                             pid: event.pid,
                             name: event.comm.clone(),
-                            path: Some(event.path.clone()),
+                            path: Some(if exe.is_empty() {
+                                event.path.clone()
+                            } else {
+                                exe
+                            }),
                             hash: None,
-                            cmdline: None,
+                            cmdline: (!cmdline.is_empty()).then_some(cmdline),
                             container_id: container_id.clone(),
                             parent_chain: parent_chain.clone(),
                             network_activity: Vec::new(),
@@ -596,6 +635,7 @@ async fn main() -> anyhow::Result<()> {
                             is_known_hash: false,
                             path_verdict: String::new(),
                             yara_matches: Vec::new(),
+                            rule_findings: vec![verdict.reason.clone()],
                         };
 
                         let logger_clone = logger.clone();
@@ -610,8 +650,9 @@ async fn main() -> anyhow::Result<()> {
                         // shutdown-resume set).
                         #[cfg(target_os = "linux")]
                         let stopped_pids_for_task = stopped_pids.clone();
+                        let metrics_for_task = Arc::clone(&metrics);
 
-                        deferred_tasks.push(tokio::spawn(async move {
+                        deferred_tasks.spawn(async move {
                             // Helper: remove this PID from the stopped set (linux only).
                             #[cfg(target_os = "linux")]
                             let forget_stopped = || {
@@ -620,15 +661,13 @@ async fn main() -> anyhow::Result<()> {
                                 }
                             };
 
-                            // Step 3: AI evaluation with 500ms hard timeout
-                            let ai_result = tokio::time::timeout(
-                                std::time::Duration::from_millis(500),
-                                ai_cortex.evaluate(&ctx),
-                            )
-                            .await;
+                            // Step 3: AI evaluation with a hard timeout (--ai-timeout-ms)
+                            let ai_result =
+                                tokio::time::timeout(ai_timeout, ai_cortex.evaluate(&ctx)).await;
 
                             match ai_result {
                                 Ok(Some(mut verdict)) => {
+                                    metrics_for_task.ai_verdict();
                                     // Output-side guard: high-conf SAFE from a
                                     // non-trusted path WITH a YARA hit is a
                                     // classic injection tell — demote to
@@ -728,6 +767,7 @@ async fn main() -> anyhow::Result<()> {
                                 }
                                 Ok(None) | Err(_) => {
                                     // AI unavailable or timed out — default allow
+                                    metrics_for_task.ai_timeout();
                                     println!("    [⏰] AI timeout/unavailable for PID {}. Resuming...", pid);
                                     #[cfg(target_os = "linux")]
                                     {
@@ -755,19 +795,10 @@ async fn main() -> anyhow::Result<()> {
                                     });
                                 }
                             }
-                        }));
+                        });
                     }
                 }
                 _ => {} // Log — no action needed
-            }
-        }
-
-        // Await all deferred AI tasks before next poll cycle
-        if !deferred_tasks.is_empty() {
-            for task in deferred_tasks {
-                if let Err(e) = task.await {
-                    eprintln!("    [!] Deferred AI task panicked: {}", e);
-                }
             }
         }
 
@@ -780,6 +811,8 @@ async fn main() -> anyhow::Result<()> {
         tokio::task::yield_now().await;
     }
 
+    // Stop pending reviews before resuming, so none kills after shutdown.
+    deferred_tasks.abort_all();
     #[cfg(target_os = "linux")]
     if let Ok(pids) = stopped_pids.lock() {
         use nix::sys::signal::{Signal, kill};

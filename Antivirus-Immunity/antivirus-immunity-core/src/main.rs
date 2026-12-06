@@ -341,6 +341,7 @@ async fn main() -> anyhow::Result<()> {
                                 .as_deref()
                                 .map(|path| immune_system.get_yara_matches(path))
                                 .unwrap_or_default(),
+                            rule_findings: Vec::new(),
                         };
 
                         print!("    🧠 AI Cortex analyzing... ");

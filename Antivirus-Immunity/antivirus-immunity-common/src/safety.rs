@@ -421,6 +421,7 @@ mod tests {
             is_known_hash: false,
             path_verdict: String::new(),
             yara_matches: yara.iter().map(|s| s.to_string()).collect(),
+            rule_findings: Vec::new(),
         }
     }
 
