@@ -383,7 +383,6 @@ async fn main() -> anyhow::Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let stopped_pids_for_signal = stopped_pids.clone();
         let shutdown_for_signal = Arc::clone(&shutdown);
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
@@ -406,13 +405,6 @@ async fn main() -> anyhow::Result<()> {
                 _ = sigterm.recv() => {}
             }
             eprintln!("\n[!] Signal received: resuming all SIGSTOP'd processes before exit.");
-            if let Ok(pids) = stopped_pids_for_signal.lock() {
-                use nix::sys::signal::{Signal, kill};
-                use nix::unistd::Pid;
-                for pid in pids.iter() {
-                    let _ = kill(Pid::from_raw(*pid as i32), Signal::SIGCONT);
-                }
-            }
             // Let the main loop unwind so EbpfRuntime can detach legacy TC
             // filters. process::exit would skip Drop and could leave a live
             // network policy behind after the agent stopped.
@@ -444,6 +436,9 @@ async fn main() -> anyhow::Result<()> {
         }
 
         for event in events {
+            if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             metrics.event_processed();
             // Enrich with container context
             let container_id = container_ctx.resolve_container(event.pid);
@@ -642,6 +637,7 @@ async fn main() -> anyhow::Result<()> {
                         let ai_cortex = ai_cortex.clone();
                         let pid = event.pid;
                         let comm = event.comm.clone();
+                        let observed_exec_path = event.path.clone();
                         let detail_clone = detail.clone();
                         #[cfg(target_os = "linux")]
                         let proc_start_for_task = proc_start;
@@ -651,6 +647,7 @@ async fn main() -> anyhow::Result<()> {
                         #[cfg(target_os = "linux")]
                         let stopped_pids_for_task = stopped_pids.clone();
                         let metrics_for_task = Arc::clone(&metrics);
+                        let shutdown_for_task = Arc::clone(&shutdown);
 
                         deferred_tasks.spawn(async move {
                             // Helper: remove this PID from the stopped set (linux only).
@@ -664,6 +661,9 @@ async fn main() -> anyhow::Result<()> {
                             // Step 3: AI evaluation with a hard timeout (--ai-timeout-ms)
                             let ai_result =
                                 tokio::time::timeout(ai_timeout, ai_cortex.evaluate(&ctx)).await;
+                            if shutdown_for_task.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
 
                             match ai_result {
                                 Ok(Some(mut verdict)) => {
@@ -697,7 +697,9 @@ async fn main() -> anyhow::Result<()> {
                                             // Windows core crate: require both high
                                             // confidence AND a non-trusted path. Otherwise
                                             // suppress the kill and resume for human review.
-                                            let path_str = ctx.path.as_deref().unwrap_or("");
+                                            // Preserve the exec event's path for the safety gate.
+                                            // The resolved executable in the prompt may be an interpreter.
+                                            let path_str = observed_exec_path.as_str();
                                             let destructive_ok = antivirus_immunity_common::safety::ai_destructive_allowed_by_path(
                                                 verdict.confidence, path_str,
                                             );
@@ -811,8 +813,9 @@ async fn main() -> anyhow::Result<()> {
         tokio::task::yield_now().await;
     }
 
-    // Stop pending reviews before resuming, so none kills after shutdown.
-    deferred_tasks.abort_all();
+    // Cancellation cannot interrupt a task already applying a verdict. Wait for
+    // every task to finish before resuming the processes still in the stop set.
+    deferred_tasks.shutdown().await;
     #[cfg(target_os = "linux")]
     if let Ok(pids) = stopped_pids.lock() {
         use nix::sys::signal::{Signal, kill};
