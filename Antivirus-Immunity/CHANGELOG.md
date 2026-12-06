@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Userspace exec policy no longer trusts `comm` alone: whitelisted names only pass from root-owned install prefixes; the same name from `/tmp`, a home directory, a relative path or a traversal path is flagged as masquerading.
+- Exec from memfd, deleted inodes, `/dev/shm` or `/proc/<pid>/fd` and from world-writable directories is High severity, as is a web server (nginx/apache/php-fpm...) spawning a shell or downloader.
+
 ## 0.7.0 - 2026-07-15
 
 - Added independently degradable CO-RE guard object with XDP ingress, TC/TCX egress, and BPF LSM file-open enforcement.
