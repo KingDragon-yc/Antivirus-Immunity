@@ -1,0 +1,4 @@
+[advisories]
+# The libbpf-cargo build tool enables chrono through tracing-subscriber.
+# Remove this unmaintained-only exception when that build dependency drops chrono.
+ignore = ["RUSTSEC-2026-0543"]

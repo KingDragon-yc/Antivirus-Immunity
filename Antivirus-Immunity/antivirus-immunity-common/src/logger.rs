@@ -6,7 +6,7 @@
 
 use crate::event::SecurityEvent;
 use anyhow::Result;
-use chrono::Utc;
+use jiff::Timestamp;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -84,7 +84,7 @@ impl Logger {
 
     /// Rotate log files when size limit exceeded
     fn rotate(&self) -> Result<()> {
-        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+        let ts = Timestamp::now().strftime("%Y%m%d_%H%M%S_%3f");
         let rotated = self.log_dir.join(format!("immunity_{}.jsonl", ts));
         fs::rename(&self.current_log, rotated)?;
         self.prune_rotated()?;
