@@ -66,6 +66,8 @@ enum ExecLocation {
     Ephemeral,
     /// The executable cannot be attributed to a trusted install location.
     Unresolved,
+    /// A procfs link resolves at runtime and could point outside the observed path.
+    DynamicAlias,
     /// Relative, traversal or any other path.
     Other,
 }
@@ -81,12 +83,17 @@ fn exec_location(path: &str) -> ExecLocation {
         return ExecLocation::Other;
     }
 
-    let mut parts = Vec::new();
-    let mut parent_component = false;
-    for part in path
+    let components: Vec<_> = path
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
-    {
+        .collect();
+    if let Some(location) = proc_exec_location(&components) {
+        return location;
+    }
+
+    let mut parts = Vec::new();
+    let mut parent_component = false;
+    for part in components {
         if part == ".." {
             parts.pop();
             parent_component = true;
@@ -94,24 +101,50 @@ fn exec_location(path: &str) -> ExecLocation {
             parts.push(part);
         }
     }
+    if parent_component && let Some(location) = proc_exec_location(&parts) {
+        return location;
+    }
+    absolute_exec_location(&parts, !parent_component)
+}
+
+fn proc_exec_location(components: &[&str]) -> Option<ExecLocation> {
+    let is_process = |pid: &str| {
+        matches!(pid, "self" | "thread-self") || pid.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let proc_entry = match components {
+        ["proc", pid, "task", tid, entry @ ..] if is_process(pid) && is_process(tid) => entry,
+        ["proc", pid, entry @ ..] if is_process(pid) => entry,
+        _ => return None,
+    };
+    match proc_entry {
+        ["fd", _, ..] => Some(ExecLocation::Ephemeral),
+        ["exe"] => Some(ExecLocation::Unresolved),
+        ["cwd", ..] => Some(ExecLocation::DynamicAlias),
+        ["root", suffix @ ..] => {
+            if suffix.contains(&"..") {
+                return Some(ExecLocation::DynamicAlias);
+            }
+            Some(match absolute_exec_location(suffix, false) {
+                location @ (ExecLocation::Ephemeral | ExecLocation::Writable) => location,
+                _ => ExecLocation::Unresolved,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn absolute_exec_location(parts: &[&str], may_be_trusted: bool) -> ExecLocation {
     let lexical_path = format!("/{}", parts.join("/"));
     let has_prefix = |prefixes: &[&str]| {
         prefixes
             .iter()
             .any(|prefix| lexical_path.starts_with(prefix))
     };
-    let proc_alias = |pid: &str| {
-        matches!(pid, "self" | "thread-self") || pid.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    if has_prefix(EPHEMERAL_EXEC_PREFIXES)
-        || matches!(parts.as_slice(), ["proc", pid, "fd", _, ..] if proc_alias(pid))
-    {
+    if has_prefix(EPHEMERAL_EXEC_PREFIXES) {
         ExecLocation::Ephemeral
-    } else if matches!(parts.as_slice(), ["proc", pid, "exe"] if proc_alias(pid)) {
-        ExecLocation::Unresolved
     } else if has_prefix(WRITABLE_EXEC_PREFIXES) {
         ExecLocation::Writable
-    } else if !parent_component && has_prefix(SYSTEM_EXEC_PREFIXES) {
+    } else if may_be_trusted && has_prefix(SYSTEM_EXEC_PREFIXES) {
         // Lexical normalization alone does not establish trust across `..`.
         ExecLocation::System
     } else {
@@ -290,13 +323,23 @@ impl PolicyEngine {
         let host_path = event.path.as_str();
         let container_path = container_id.and_then(|_| container_mount_relative_path(host_path));
         let location = match container_path.map(exec_location) {
-            Some(location @ (ExecLocation::Ephemeral | ExecLocation::Writable)) => location,
+            Some(
+                location @ (ExecLocation::Ephemeral
+                | ExecLocation::Writable
+                | ExecLocation::DynamicAlias),
+            ) => location,
             Some(_) => ExecLocation::Unresolved,
             None => exec_location(host_path),
         };
         if event.exe_unlinked || location == ExecLocation::Ephemeral {
             return self.suspicious_exec(format!(
                 "Fileless or deleted executable: {} ({})",
+                event.comm, event.path
+            ));
+        }
+        if location == ExecLocation::DynamicAlias {
+            return self.suspicious_exec(format!(
+                "Executable reached via unresolved process-relative path: {} ({})",
                 event.comm, event.path
             ));
         }
@@ -606,6 +649,22 @@ mod tests {
     fn executable_aliases_and_container_storage_do_not_grant_trust() {
         let reexec = judge("server", &exec("containerd", "/proc/self/exe", 1), &[]);
         assert_eq!(reexec.severity, Severity::Medium);
+        assert_eq!(
+            exec_location("/proc/self/root/usr/bin/tool"),
+            ExecLocation::Unresolved
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/tmp/build/tool"),
+            ExecLocation::Writable
+        );
+        assert_eq!(
+            exec_location("/proc/thread-self/root/dev/shm/helper"),
+            ExecLocation::Ephemeral
+        );
+        assert_eq!(
+            exec_location("/proc/42/cwd/build/helper"),
+            ExecLocation::DynamicAlias
+        );
         let event = exec(
             "nginx",
             "/var/lib/docker/overlay2/layer/merged/usr/sbin/nginx",
