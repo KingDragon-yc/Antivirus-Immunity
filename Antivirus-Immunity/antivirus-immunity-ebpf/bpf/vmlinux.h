@@ -34,6 +34,21 @@ typedef _Bool bool;
 struct task_struct {
     int tgid;
     struct task_struct *real_parent;
+    struct mm_struct *mm;
+} __attribute__((preserve_access_index));
+
+struct mm_struct {
+    struct file *exe_file;
+} __attribute__((preserve_access_index));
+
+struct inode {
+    unsigned int i_nlink;
+    unsigned long i_ino;
+    struct super_block *i_sb;
+} __attribute__((preserve_access_index));
+
+struct super_block {
+    unsigned int s_dev;
 } __attribute__((preserve_access_index));
 
 struct vfsmount;
@@ -47,6 +62,7 @@ struct path {
 struct file {
     struct path f_path;
     unsigned int f_flags;
+    struct inode *f_inode;
 } __attribute__((preserve_access_index));
 
 struct xdp_md {

@@ -32,6 +32,33 @@ pub fn read_exe(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Resolve the executable only when its device and inode match the exec event.
+/// The descriptor keeps the metadata and returned path tied to the same file.
+pub fn read_matching_exe(pid: u32, expected: crate::probe::ExecFileId) -> Option<String> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let link = format!("/proc/{pid}/exe");
+    let fd = open(
+        link.as_str(),
+        OFlag::O_PATH | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = fs::File::from(fd);
+    let metadata = file.metadata().ok()?;
+    let dev = metadata.dev();
+    // Kernel dev_t uses a 12-bit major and a 20-bit minor.
+    let device = (libc::major(dev) << 20) | libc::minor(dev);
+    if metadata.ino() != expected.inode || device != expected.device {
+        return None;
+    }
+    let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    Some(target.to_string_lossy().into_owned())
+}
+
 /// Read `/proc/<pid>/cmdline` as one space-separated line, reading at most
 /// `max_bytes`. Returns an empty string when unreadable (exited, kernel thread).
 pub fn read_cmdline(pid: u32, max_bytes: u64) -> String {
@@ -124,6 +151,25 @@ fn parse_field_after_comm(stat: &str, idx: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_exe_link_against_kernel_file_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let pid = std::process::id();
+        let stat = fs::metadata("/proc/self/exe").unwrap();
+        let device = (libc::major(stat.dev()) << 20) | libc::minor(stat.dev());
+        let mut identity = crate::probe::ExecFileId {
+            inode: stat.ino(),
+            device,
+        };
+        assert_eq!(
+            read_matching_exe(pid, identity).as_deref(),
+            Some(read_exe(pid).as_str())
+        );
+        identity.inode ^= 1;
+        assert_eq!(read_matching_exe(pid, identity), None);
+    }
 
     #[test]
     fn parse_ppid_normal_comm() {

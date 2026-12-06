@@ -37,6 +37,164 @@ struct NetworkRule {
     addr_pattern: Option<String>,
 }
 
+/// Root-owned install prefixes. `comm` is derived from the exec filename, so a
+/// whitelisted name only means something when the binary lives here.
+const SYSTEM_EXEC_PREFIXES: &[&str] = &[
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/opt/",
+    "/snap/",
+    "/nix/store/",
+];
+const WRITABLE_EXEC_PREFIXES: &[&str] = &["/tmp/", "/var/tmp/", "/run/user/"];
+const EPHEMERAL_EXEC_PREFIXES: &[&str] = &["/dev/shm/", "/run/shm/", "/dev/fd/"];
+const WEB_SERVICES: &[&str] = &["nginx", "apache2", "httpd", "lighttpd", "caddy"];
+const SHELL_OR_DOWNLOADER: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ash", "ksh", "busybox", "curl", "wget", "nc", "ncat", "socat",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecLocation {
+    /// Root-owned install prefix.
+    System,
+    /// World-writable staging directory.
+    Writable,
+    /// memfd, deleted inode or `/proc/<pid>/fd/N`: nothing durable on disk.
+    Ephemeral,
+    /// The executable cannot be attributed to a trusted install location.
+    Unresolved,
+    /// A procfs link resolves at runtime and could point outside the observed path.
+    DynamicAlias,
+    /// Relative, traversal or any other path.
+    Other,
+}
+
+fn exec_location(path: &str) -> ExecLocation {
+    if path.ends_with(" (deleted)") || path.starts_with("/memfd:") || path.starts_with("memfd:") {
+        return ExecLocation::Ephemeral;
+    }
+    if path.is_empty() {
+        return ExecLocation::Unresolved;
+    }
+    if !path.starts_with('/') {
+        return ExecLocation::Other;
+    }
+
+    let components: Vec<_> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if let Some(location) = proc_exec_location(&components) {
+        return location;
+    }
+
+    let mut parts = Vec::new();
+    let mut parent_component = false;
+    for part in components {
+        if part == ".." {
+            parts.pop();
+            parent_component = true;
+        } else {
+            parts.push(part);
+        }
+    }
+    if parent_component && let Some(location) = proc_exec_location(&parts) {
+        return location;
+    }
+    absolute_exec_location(&parts, !parent_component)
+}
+
+fn proc_exec_location(mut components: &[&str]) -> Option<ExecLocation> {
+    let is_process = |pid: &str| {
+        matches!(pid, "self" | "thread-self") || pid.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut crossed_root = false;
+    loop {
+        let entry = match components {
+            ["proc", pid, "task", tid, entry @ ..] if is_process(pid) && is_process(tid) => entry,
+            ["proc", pid, entry @ ..] if is_process(pid) => entry,
+            _ => break,
+        };
+        match entry {
+            ["fd", _, ..] => return Some(ExecLocation::Ephemeral),
+            ["exe"] => return Some(ExecLocation::Unresolved),
+            ["cwd", ..] | ["map_files", _, ..] => return Some(ExecLocation::DynamicAlias),
+            ["root", suffix @ ..] => {
+                if suffix.contains(&"..") {
+                    return Some(ExecLocation::DynamicAlias);
+                }
+                // A root alias may expose another procfs mount. Each pass removes a prefix.
+                components = suffix;
+                crossed_root = true;
+            }
+            _ => break,
+        }
+    }
+    crossed_root.then(|| match absolute_exec_location(components, true) {
+        ExecLocation::System => ExecLocation::Unresolved,
+        location => location,
+    })
+}
+
+fn absolute_exec_location(parts: &[&str], may_be_trusted: bool) -> ExecLocation {
+    let lexical_path = format!("/{}", parts.join("/"));
+    let has_prefix = |prefixes: &[&str]| {
+        prefixes
+            .iter()
+            .any(|prefix| lexical_path.starts_with(prefix))
+    };
+    if has_prefix(EPHEMERAL_EXEC_PREFIXES) {
+        ExecLocation::Ephemeral
+    } else if has_prefix(WRITABLE_EXEC_PREFIXES) {
+        ExecLocation::Writable
+    } else if may_be_trusted && has_prefix(SYSTEM_EXEC_PREFIXES) {
+        // Lexical normalization alone does not establish trust across `..`.
+        ExecLocation::System
+    } else {
+        ExecLocation::Other
+    }
+}
+
+fn container_mount_relative_path(path: &str) -> Option<&str> {
+    let component = if path.starts_with("/var/lib/docker/overlay2/") {
+        "/merged/"
+    } else if path.starts_with("/run/containerd/") {
+        "/rootfs/"
+    } else {
+        return None;
+    };
+    let (mount, _) = path.split_once(component)?;
+    path.get(mount.len() + component.len() - 1..)
+}
+
+fn observed_exec_location(path: &str, container_id: Option<&str>) -> ExecLocation {
+    let container_path = container_id.and_then(|_| container_mount_relative_path(path));
+    match container_path.map(exec_location) {
+        Some(
+            location @ (ExecLocation::Ephemeral
+            | ExecLocation::Writable
+            | ExecLocation::DynamicAlias),
+        ) => location,
+        Some(_) => ExecLocation::Unresolved,
+        None => exec_location(path),
+    }
+}
+
+/// Ancestry entries are rendered as `comm (pid)`.
+fn parent_comm(parent_chain: &[String], ppid: u32) -> Option<&str> {
+    let suffix = format!(" ({ppid})");
+    parent_chain
+        .iter()
+        .find_map(|entry| entry.strip_suffix(suffix.as_str()))
+}
+
+fn is_web_service(comm: &str) -> bool {
+    WEB_SERVICES.contains(&comm) || comm.starts_with("php-fpm")
+}
+
 impl PolicyEngine {
     pub fn new(
         profile: &str,
@@ -181,13 +339,77 @@ impl PolicyEngine {
         container_id: Option<&str>,
         parent_chain: &[String],
     ) -> PolicyVerdict {
-        // Whitelisted?
-        if self.whitelist_comms.contains(&event.comm) {
-            return PolicyVerdict {
-                action: ResponseAction::Log,
-                severity: Severity::Info,
-                reason: "Whitelisted process".to_string(),
-            };
+        let whitelisted = self.whitelist_comms.contains(&event.comm);
+        let mut location = observed_exec_location(&event.path, container_id);
+        #[cfg(target_os = "linux")]
+        let verified = event
+            .exec_file_id
+            .filter(|_| {
+                event.exec_path_truncated
+                    || matches!(location, ExecLocation::Other | ExecLocation::Unresolved)
+                    || (whitelisted && location == ExecLocation::System)
+            })
+            .and_then(|id| crate::procfs::read_matching_exe(event.pid, id))
+            .map(|path| observed_exec_location(&path, container_id));
+        #[cfg(not(target_os = "linux"))]
+        let verified: Option<ExecLocation> = None;
+
+        if let Some(actual) = verified {
+            if matches!(actual, ExecLocation::Ephemeral | ExecLocation::Writable)
+                || location == ExecLocation::System
+            {
+                location = actual;
+            }
+        } else if event.exec_path_truncated {
+            return self.suspicious_exec(format!(
+                "Executable location could not be verified after path truncation: {} ({})",
+                event.comm, event.path
+            ));
+        } else if whitelisted && location == ExecLocation::System && event.exec_file_id.is_some() {
+            location = ExecLocation::Unresolved;
+        }
+        if event.exe_unlinked || location == ExecLocation::Ephemeral {
+            return self.suspicious_exec(format!(
+                "Fileless or deleted executable: {} ({})",
+                event.comm, event.path
+            ));
+        }
+        if location == ExecLocation::DynamicAlias {
+            return self.suspicious_exec(format!(
+                "Executable reached via unresolved process-relative path: {} ({})",
+                event.comm, event.path
+            ));
+        }
+
+        if SHELL_OR_DOWNLOADER.contains(&event.comm.as_str())
+            && let Some(parent) = parent_comm(parent_chain, event.ppid)
+            && is_web_service(parent)
+        {
+            return self.suspicious_exec(format!(
+                "Web service {} spawned {} (webshell pattern)",
+                parent, event.comm
+            ));
+        }
+
+        if whitelisted {
+            if location == ExecLocation::System {
+                return PolicyVerdict {
+                    action: ResponseAction::Log,
+                    severity: Severity::Info,
+                    reason: "Whitelisted process".to_string(),
+                };
+            }
+            if location == ExecLocation::Unresolved {
+                return PolicyVerdict {
+                    action: ResponseAction::Monitor,
+                    severity: Severity::Medium,
+                    reason: "Executable install location could not be verified".to_string(),
+                };
+            }
+            return self.suspicious_exec(format!(
+                "Trusted process name from untrusted location: {} ({})",
+                event.comm, event.path
+            ));
         }
 
         // AI Agent profile: check if parent chain is legitimate
@@ -226,11 +448,28 @@ impl PolicyEngine {
             }
         }
 
+        if location == ExecLocation::Writable {
+            return self.suspicious_exec(format!(
+                "Execution from world-writable directory: {}",
+                event.path
+            ));
+        }
+
         // Unknown process — default
         PolicyVerdict {
             action: ResponseAction::Monitor,
             severity: Severity::Medium,
             reason: format!("Unknown process: {}", event.comm),
+        }
+    }
+
+    /// High severity with `Monitor`: in enforce mode this routes the exec
+    /// through deferred blocking so AI Cortex acts as the tie-breaker.
+    fn suspicious_exec(&self, reason: String) -> PolicyVerdict {
+        PolicyVerdict {
+            action: ResponseAction::Monitor,
+            severity: Severity::High,
+            reason,
         }
     }
 
@@ -377,7 +616,28 @@ fn path_matches(path: &str, protected: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::path_matches;
+    use super::*;
+
+    fn exec(comm: &str, path: &str, ppid: u32) -> RawProbeEvent {
+        RawProbeEvent {
+            pid: 200,
+            ppid,
+            comm: comm.to_string(),
+            path: path.to_string(),
+            event_type: ProbeType::Execve,
+            exe_unlinked: false,
+            exec_path_truncated: false,
+            exec_file_id: None,
+            detail: String::new(),
+            cgroup_id: 0,
+            ns_pid: 200,
+        }
+    }
+
+    fn judge(profile: &str, event: &RawProbeEvent, chain: &[&str]) -> PolicyVerdict {
+        let chain: Vec<String> = chain.iter().map(|entry| entry.to_string()).collect();
+        PolicyEngine::new(profile, "enforce", Vec::new(), None).evaluate(event, None, &chain)
+    }
 
     #[test]
     fn protected_path_matching_observes_component_boundaries() {
@@ -385,5 +645,145 @@ mod tests {
         assert!(path_matches("/root/.ssh/authorized_keys", "/root/.ssh"));
         assert!(!path_matches("/etc/shadow.bak", "/etc/shadow"));
         assert!(!path_matches("/root/.ssh-old/key", "/root/.ssh"));
+    }
+
+    #[test]
+    fn whitelist_requires_system_location() {
+        let verdict = judge("server", &exec("sshd", "/usr/sbin/sshd", 1), &[]);
+        assert_eq!(verdict.severity, Severity::Info);
+
+        for path in [
+            "/tmp/sshd",
+            "/home/bob/.cache/sshd",
+            "./sshd",
+            "/usr/../tmp/sshd",
+            "/proc/self/root/home/bob/bin/sshd",
+        ] {
+            let verdict = judge("server", &exec("sshd", path, 1), &[]);
+            assert_eq!(verdict.severity, Severity::High, "{path}");
+            assert_eq!(verdict.action, ResponseAction::Monitor, "{path}");
+        }
+        let mut shortened = exec("sshd", "/usr/sbin/sshd", 1);
+        shortened.exec_path_truncated = true;
+        assert_eq!(judge("server", &shortened, &[]).severity, Severity::High);
+    }
+
+    #[test]
+    fn fileless_and_deleted_executables_are_high() {
+        for path in [
+            "/memfd:payload (deleted)",
+            "/usr/bin/python3 (deleted)",
+            "/dev/shm/.x",
+            "/proc/self/fd/3",
+        ] {
+            assert_eq!(
+                judge("server", &exec("x", path, 1), &[]).severity,
+                Severity::High,
+                "{path}"
+            );
+        }
+
+        let mut event = exec("tool", "", 1);
+        event.exe_unlinked = true;
+        assert_eq!(judge("server", &event, &[]).severity, Severity::High);
+    }
+
+    #[test]
+    fn executable_aliases_and_container_storage_do_not_grant_trust() {
+        let reexec = judge("server", &exec("containerd", "/proc/self/exe", 1), &[]);
+        assert_eq!(reexec.severity, Severity::Medium);
+        assert_eq!(
+            exec_location("/proc/self/root/usr/bin/tool"),
+            ExecLocation::Unresolved
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/tmp/build/tool"),
+            ExecLocation::Writable
+        );
+        assert_eq!(
+            exec_location("/proc/thread-self/root/dev/shm/helper"),
+            ExecLocation::Ephemeral
+        );
+        assert_eq!(
+            exec_location("/proc/42/cwd/build/helper"),
+            ExecLocation::DynamicAlias
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/proc/thread-self/root/tmp/build/helper"),
+            ExecLocation::Writable
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/proc/thread-self/fd/3"),
+            ExecLocation::Ephemeral
+        );
+        assert_eq!(
+            exec_location("/proc/self/map_files/1000-2000"),
+            ExecLocation::DynamicAlias
+        );
+        let event = exec(
+            "nginx",
+            "/var/lib/docker/overlay2/layer/merged/usr/sbin/nginx",
+            1,
+        );
+        let policy = PolicyEngine::new("server", "enforce", Vec::new(), None);
+        let verdict = policy.evaluate(&event, Some("container"), &[]);
+        assert_eq!(verdict.action, ResponseAction::Monitor);
+        assert_eq!(verdict.severity, Severity::Medium);
+        let event = exec("nginx", "/run/containerd/task/rootfs/tmp/nginx", 1);
+        assert_eq!(
+            policy.evaluate(&event, Some("container"), &[]).severity,
+            Severity::High
+        );
+    }
+
+    #[test]
+    fn writable_directory_exec_is_high_but_home_is_not() {
+        assert_eq!(
+            judge("server", &exec("kworker", "/var/tmp/kworker", 1), &[]).severity,
+            Severity::High
+        );
+        assert_eq!(exec_location("//tmp/build/./tool"), ExecLocation::Writable);
+        assert_eq!(exec_location("/usr/bin/../bin/tool"), ExecLocation::Other);
+        assert_eq!(
+            judge("server", &exec("tool", "/home/bob/bin/tool", 1), &[]).severity,
+            Severity::Medium
+        );
+    }
+
+    #[test]
+    fn web_service_spawning_shell_is_high() {
+        let chain = ["systemd (1)", "nginx (100)", "sh (200)"];
+        let verdict = judge("server", &exec("sh", "/usr/bin/sh", 100), &chain);
+        assert_eq!(verdict.severity, Severity::High);
+        assert!(verdict.reason.contains("webshell"));
+
+        let chain = ["systemd (1)", "php-fpm8.2 (100)", "curl (200)"];
+        assert_eq!(
+            judge("server", &exec("curl", "/usr/bin/curl", 100), &chain).severity,
+            Severity::High
+        );
+
+        let chain = ["systemd (1)", "sshd (100)", "bash (200)"];
+        assert_eq!(
+            judge("server", &exec("bash", "/usr/bin/bash", 100), &chain).severity,
+            Severity::Medium
+        );
+    }
+
+    #[test]
+    fn ai_agent_children_may_build_in_tmp_but_not_run_fileless() {
+        let chain = ["python3 (50)", "cc1 (200)"];
+        assert_eq!(
+            judge("ai-agent", &exec("cc1", "/tmp/build/cc1", 50), &chain).severity,
+            Severity::Low
+        );
+        assert_eq!(
+            judge("ai-agent", &exec("x", "/dev/shm/x", 50), &chain).severity,
+            Severity::High
+        );
+        assert_eq!(
+            judge("ai-agent", &exec("x", "/run/shm/x", 50), &chain).severity,
+            Severity::High
+        );
     }
 }

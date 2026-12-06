@@ -30,11 +30,21 @@ pub struct RawProbeEvent {
     pub comm: String,
     pub path: String,
     pub event_type: ProbeType,
+    pub exe_unlinked: bool,
+    pub exec_path_truncated: bool,
+    pub exec_file_id: Option<ExecFileId>,
     pub detail: String,
     /// Cgroup ID for container mapping
     pub cgroup_id: u64,
     /// PID namespace ID
     pub ns_pid: u32,
+}
+
+/// Kernel identity of the actual file loaded by an exec event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecFileId {
+    pub inode: u64,
+    pub device: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +245,9 @@ impl ProbeManager {
                                 comm: comm.clone(),
                                 path: path.clone(),
                                 event_type: ProbeType::Execve,
+                                exe_unlinked: false,
+                                exec_path_truncated: false,
+                                exec_file_id: None,
                                 detail: format!("exec: {} ({})", comm, path),
                                 cgroup_id,
                                 ns_pid: pid,
