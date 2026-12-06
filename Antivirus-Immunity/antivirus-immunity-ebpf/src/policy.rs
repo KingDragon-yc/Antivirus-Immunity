@@ -107,30 +107,36 @@ fn exec_location(path: &str) -> ExecLocation {
     absolute_exec_location(&parts, !parent_component)
 }
 
-fn proc_exec_location(components: &[&str]) -> Option<ExecLocation> {
+fn proc_exec_location(mut components: &[&str]) -> Option<ExecLocation> {
     let is_process = |pid: &str| {
         matches!(pid, "self" | "thread-self") || pid.bytes().all(|byte| byte.is_ascii_digit())
     };
-    let proc_entry = match components {
-        ["proc", pid, "task", tid, entry @ ..] if is_process(pid) && is_process(tid) => entry,
-        ["proc", pid, entry @ ..] if is_process(pid) => entry,
-        _ => return None,
-    };
-    match proc_entry {
-        ["fd", _, ..] => Some(ExecLocation::Ephemeral),
-        ["exe"] => Some(ExecLocation::Unresolved),
-        ["cwd", ..] => Some(ExecLocation::DynamicAlias),
-        ["root", suffix @ ..] => {
-            if suffix.contains(&"..") {
-                return Some(ExecLocation::DynamicAlias);
+    let mut crossed_root = false;
+    loop {
+        let entry = match components {
+            ["proc", pid, "task", tid, entry @ ..] if is_process(pid) && is_process(tid) => entry,
+            ["proc", pid, entry @ ..] if is_process(pid) => entry,
+            _ => break,
+        };
+        match entry {
+            ["fd", _, ..] => return Some(ExecLocation::Ephemeral),
+            ["exe"] => return Some(ExecLocation::Unresolved),
+            ["cwd", ..] | ["map_files", _, ..] => return Some(ExecLocation::DynamicAlias),
+            ["root", suffix @ ..] => {
+                if suffix.contains(&"..") {
+                    return Some(ExecLocation::DynamicAlias);
+                }
+                // A root alias may expose another procfs mount. Each pass removes a prefix.
+                components = suffix;
+                crossed_root = true;
             }
-            Some(match absolute_exec_location(suffix, false) {
-                location @ (ExecLocation::Ephemeral | ExecLocation::Writable) => location,
-                _ => ExecLocation::Unresolved,
-            })
+            _ => break,
         }
-        _ => None,
     }
+    crossed_root.then(|| match absolute_exec_location(components, false) {
+        location @ (ExecLocation::Ephemeral | ExecLocation::Writable) => location,
+        _ => ExecLocation::Unresolved,
+    })
 }
 
 fn absolute_exec_location(parts: &[&str], may_be_trusted: bool) -> ExecLocation {
@@ -663,6 +669,18 @@ mod tests {
         );
         assert_eq!(
             exec_location("/proc/42/cwd/build/helper"),
+            ExecLocation::DynamicAlias
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/proc/thread-self/root/tmp/build/helper"),
+            ExecLocation::Writable
+        );
+        assert_eq!(
+            exec_location("/proc/self/root/proc/thread-self/fd/3"),
+            ExecLocation::Ephemeral
+        );
+        assert_eq!(
+            exec_location("/proc/self/map_files/1000-2000"),
             ExecLocation::DynamicAlias
         );
         let event = exec(
