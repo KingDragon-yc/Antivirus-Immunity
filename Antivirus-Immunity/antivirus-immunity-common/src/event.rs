@@ -3,7 +3,7 @@
 //! 统一的事件类型，供 Windows (ToolHelp32) 和 Linux (eBPF) 后端共用。
 //! eBPF 探针在内核态产生原始事件，用户态将其转换为此处定义的通用格式。
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// 通用进程信息 — 平台无关
@@ -91,7 +91,7 @@ pub struct CredChangeEvent {
 /// 安全事件 — 所有子系统最终输出的统一格式
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityEvent {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub event_type: SecurityEventType,
     pub severity: Severity,
     pub pid: Option<u32>,
@@ -171,4 +171,22 @@ pub enum DangerLevel {
     Elevated,
     High,
     Critical,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_events_round_trip_existing_rfc3339_timestamps() {
+        let saved = serde_json::json!({
+            "timestamp": "2026-07-01T12:34:56.123Z",
+            "event_type": "SystemStart",
+            "severity": "Info",
+            "detail": "started",
+        });
+        let event: SecurityEvent = serde_json::from_value(saved.clone()).unwrap();
+        let encoded = serde_json::to_value(event).unwrap();
+        assert_eq!(encoded["timestamp"], saved["timestamp"]);
+    }
 }
