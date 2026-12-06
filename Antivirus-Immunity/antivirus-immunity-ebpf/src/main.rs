@@ -338,7 +338,7 @@ async fn main() -> anyhow::Result<()> {
     println!();
 
     // ==================== PROCESS TREE ====================
-    let proc_tree = process_tree::ProcessTree::new();
+    let mut proc_tree = process_tree::ProcessTree::new();
     println!("[+] Process ancestry tracker initialized.");
 
     println!("[!] Press Ctrl+C to stop.");
@@ -431,6 +431,11 @@ async fn main() -> anyhow::Result<()> {
             let container_id = container_ctx.resolve_container(event.pid);
 
             // Build process ancestry for AI context
+            match &event.event_type {
+                probe::ProbeType::Execve => proc_tree.record(event.pid, event.ppid, &event.comm),
+                probe::ProbeType::Exit => proc_tree.mark_exited(event.pid),
+                _ => {}
+            }
             let parent_chain = proc_tree.get_ancestry(event.pid);
 
             // ── Rule-based policy evaluation (fast path) ──
