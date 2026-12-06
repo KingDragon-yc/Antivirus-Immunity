@@ -128,6 +128,10 @@ pub struct ProcessContext {
     /// populates this; Linux `ebpf` currently leaves it empty.
     #[serde(default)]
     pub yara_matches: Vec<String>,
+    /// Rule-engine findings that escalated this process to AI review. They
+    /// can embed attacker-chosen names, so they are sanitized like any field.
+    #[serde(default)]
+    pub rule_findings: Vec<String>,
 }
 
 pub struct AiCortex {
@@ -248,6 +252,11 @@ impl AiCortex {
         } else {
             ctx.file_access.join("; ")
         };
+        let findings = if ctx.rule_findings.is_empty() {
+            "None".to_string()
+        } else {
+            ctx.rule_findings.join("; ")
+        };
 
         // Desensitize `is_known_hash`: never surface the raw boolean to the
         // model. A process that poisoned the trusted DB during learning could
@@ -289,6 +298,7 @@ strong indicator of malicious intent.
 - **File Access**: «{}»
 - **Path Validation**: «{}»
 - **YARA Matches**: «{}»
+- **Rule Engine Findings**: «{}»
 - **System Danger Level**: «{}»
 - **Hash Trust Status**: {}
 
@@ -318,6 +328,7 @@ strong indicator of malicious intent.
             sanitize_field(&files),
             sanitize_field(&ctx.path_verdict),
             sanitize_field(&yara),
+            sanitize_field(&findings),
             sanitize_field(&ctx.danger_level),
             hash_trust_hint,
         )

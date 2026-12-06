@@ -32,6 +32,20 @@ pub fn read_exe(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// Read `/proc/<pid>/cmdline` as one space-separated line, reading at most
+/// `max_bytes`. Returns an empty string when unreadable (exited, kernel thread).
+pub fn read_cmdline(pid: u32, max_bytes: u64) -> String {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(format!("/proc/{}/cmdline", pid)) else {
+        return String::new();
+    };
+    let mut raw = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    render_cmdline(&raw)
+}
+
 /// Read the parent PID (field 4) from `/proc/<pid>/stat`. Returns 0 on any
 /// failure (consistent with the prior call-site `unwrap_or(0)` assumption).
 pub fn read_ppid(pid: u32) -> u32 {
@@ -62,6 +76,15 @@ pub fn read_parent(pid: u32) -> Option<(u32, String)> {
 }
 
 // ─── pure parsers (unit-testable without /proc) ───
+
+/// `argv` is NUL-separated (and usually NUL-terminated); join it with spaces.
+pub fn render_cmdline(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .split('\0')
+        .filter(|arg| !arg.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// Parse the parent PID out of a `/proc/<pid>/stat` line.
 ///
@@ -133,6 +156,16 @@ mod tests {
     fn parse_ppid_malformed_returns_none() {
         assert_eq!(parse_ppid(""), None);
         assert_eq!(parse_ppid("no parens here"), None);
+    }
+
+    #[test]
+    fn cmdline_joins_nul_separated_argv() {
+        assert_eq!(
+            render_cmdline(b"/bin/sh\0-c\0curl x | sh\0"),
+            "/bin/sh -c curl x | sh"
+        );
+        assert_eq!(render_cmdline(b""), "");
+        assert_eq!(render_cmdline(b"bad\xff\0arg"), "bad\u{fffd} arg");
     }
 
     #[test]

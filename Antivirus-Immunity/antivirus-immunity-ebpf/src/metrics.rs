@@ -23,6 +23,9 @@ pub struct Metrics {
     xdp_blocked: AtomicU64,
     tc_blocked: AtomicU64,
     lsm_blocked: AtomicU64,
+    ai_verdicts: AtomicU64,
+    ai_timeouts: AtomicU64,
+    ai_skipped: AtomicU64,
     core_attached: AtomicBool,
     xdp_attached: AtomicBool,
     tc_attached: AtomicBool,
@@ -44,6 +47,18 @@ impl Metrics {
 
     pub fn threat_match(&self) {
         self.threat_matches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ai_verdict(&self) {
+        self.ai_verdicts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ai_timeout(&self) {
+        self.ai_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ai_skipped(&self) {
+        self.ai_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_attach_status(&self, core: bool, xdp: bool, tc: bool, lsm: bool) {
@@ -118,6 +133,24 @@ impl Metrics {
             "immunity_lsm_blocked_total",
             "File operations denied by BPF LSM.",
             self.lsm_blocked.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "immunity_ai_deferred_verdicts_total",
+            "Deferred-blocking AI reviews that returned a verdict in time.",
+            self.ai_verdicts.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "immunity_ai_deferred_timeouts_total",
+            "Deferred-blocking AI reviews that timed out or failed (process resumed).",
+            self.ai_timeouts.load(Ordering::Relaxed),
+        );
+        metric(
+            &mut output,
+            "immunity_ai_deferred_skipped_total",
+            "High-severity execs not suspended because the deferred-review limit was reached.",
+            self.ai_skipped.load(Ordering::Relaxed),
         );
         gauge(
             &mut output,
@@ -207,9 +240,12 @@ mod tests {
     fn exposition_has_stable_names_and_values() {
         let metrics = Metrics::default();
         metrics.event_processed();
+        metrics.ai_timeout();
         metrics.set_attach_status(true, false, true, false);
         let output = metrics.render();
         assert!(output.contains("immunity_events_processed_total 1"));
+        assert!(output.contains("immunity_ai_deferred_timeouts_total 1"));
+        assert!(output.contains("immunity_ai_deferred_verdicts_total 0"));
         assert!(output.contains("immunity_probe_attached{probe=\"core\"} 1"));
         assert!(output.contains("immunity_probe_attached{probe=\"xdp\"} 0"));
     }
