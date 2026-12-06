@@ -55,8 +55,8 @@ use antivirus_immunity_common::{
     event::{DangerLevel, SecurityEvent, SecurityEventType, Severity},
     logger::Logger,
 };
-use chrono::Utc;
 use clap::Parser;
+use jiff::Timestamp;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -296,7 +296,7 @@ async fn main() -> anyhow::Result<()> {
 
     // ==================== LOG SYSTEM START ====================
     logger.log(&SecurityEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: SecurityEventType::SystemStart,
         severity: Severity::Info,
         pid: None,
@@ -506,7 +506,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             logger.log(&SecurityEvent {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 event_type: security_event_type,
                 severity: verdict.severity.clone(),
                 pid: Some(event.pid),
@@ -708,7 +708,7 @@ async fn main() -> anyhow::Result<()> {
                                     };
 
                                     logger_clone.log(&SecurityEvent {
-                                        timestamp: Utc::now(),
+                                        timestamp: Timestamp::now(),
                                         event_type: SecurityEventType::AiAnalysis,
                                         severity: Severity::High,
                                         pid: Some(pid),
@@ -738,7 +738,7 @@ async fn main() -> anyhow::Result<()> {
                                     }
 
                                     logger_clone.log(&SecurityEvent {
-                                        timestamp: Utc::now(),
+                                        timestamp: Timestamp::now(),
                                         event_type: SecurityEventType::AiAnalysis,
                                         severity: Severity::Medium,
                                         pid: Some(pid),
@@ -790,7 +790,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     logger.log(&SecurityEvent {
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         event_type: SecurityEventType::SystemStop,
         severity: Severity::Info,
         pid: None,
