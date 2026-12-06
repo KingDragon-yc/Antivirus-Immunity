@@ -18,17 +18,26 @@ const EXITED_TTL: Duration = Duration::from_secs(30);
 /// Upper bound on tracked processes; beyond it `/proc` remains the fallback.
 const DEFAULT_CAPACITY: usize = 32_768;
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct ProcessKey {
+    pid: u32,
+    generation: u64,
+}
+
 struct Node {
     ppid: u32,
+    parent: Option<ProcessKey>,
     comm: String,
     exited_at: Option<Instant>,
 }
 
 /// 进程族谱
 pub struct ProcessTree {
-    tree: HashMap<u32, Node>,
+    tree: HashMap<ProcessKey, Node>,
+    latest: HashMap<u32, ProcessKey>,
+    next_generation: u64,
     /// Exit order, used to expire tombstones without scanning the map.
-    exits: VecDeque<(Instant, u32)>,
+    exits: VecDeque<(Instant, ProcessKey)>,
     capacity: usize,
 }
 
@@ -40,6 +49,8 @@ impl ProcessTree {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             tree: HashMap::new(),
+            latest: HashMap::new(),
+            next_generation: 0,
             exits: VecDeque::new(),
             capacity,
         }
@@ -57,16 +68,34 @@ impl ProcessTree {
 
     fn record_at(&mut self, pid: u32, ppid: u32, comm: &str, now: Instant) {
         self.expire(now);
-        if !self.tree.contains_key(&pid) && self.tree.len() >= self.capacity {
-            self.evict_oldest_exited();
+        let parent = self.latest.get(&ppid).copied();
+        let active = self.latest.get(&pid).copied().filter(|key| {
+            self.tree
+                .get(key)
+                .is_some_and(|node| node.exited_at.is_none())
+        });
+        let key = if let Some(key) = active {
+            key
+        } else {
+            if self.tree.len() >= self.capacity {
+                self.evict_front();
+            }
             if self.tree.len() >= self.capacity {
                 return;
             }
-        }
+            let key = ProcessKey {
+                pid,
+                generation: self.next_generation,
+            };
+            self.next_generation += 1;
+            self.latest.insert(pid, key);
+            key
+        };
         self.tree.insert(
-            pid,
+            key,
             Node {
                 ppid,
+                parent,
                 comm: comm.to_string(),
                 exited_at: None,
             },
@@ -75,11 +104,12 @@ impl ProcessTree {
 
     fn mark_exited_at(&mut self, pid: u32, now: Instant) {
         self.expire(now);
-        if let Some(node) = self.tree.get_mut(&pid)
+        if let Some(&key) = self.latest.get(&pid)
+            && let Some(node) = self.tree.get_mut(&key)
             && node.exited_at.is_none()
         {
             node.exited_at = Some(now);
-            self.exits.push_back((now, pid));
+            self.exits.push_back((now, key));
         }
     }
 
@@ -88,20 +118,15 @@ impl ProcessTree {
             if now.duration_since(at) < EXITED_TTL {
                 break;
             }
-            self.evict_oldest_exited();
+            self.evict_front();
         }
     }
 
-    fn evict_oldest_exited(&mut self) {
-        while let Some((at, pid)) = self.exits.pop_front() {
-            // Skip stale entries: the PID may have been reused by a new exec.
-            if self
-                .tree
-                .get(&pid)
-                .is_some_and(|node| node.exited_at == Some(at))
-            {
-                self.tree.remove(&pid);
-                return;
+    fn evict_front(&mut self) {
+        if let Some((_, key)) = self.exits.pop_front() {
+            self.tree.remove(&key);
+            if self.latest.get(&key.pid) == Some(&key) {
+                self.latest.remove(&key.pid);
             }
         }
     }
@@ -110,15 +135,21 @@ impl ProcessTree {
     pub fn get_ancestry(&self, pid: u32) -> Vec<String> {
         let mut chain = Vec::new();
         let mut current = pid;
+        let mut key = self.latest.get(&pid).copied();
         let mut depth = 0;
 
         while depth < 16 {
-            if let Some(node) = self.tree.get(&current) {
+            if let Some(identity) = key {
+                // An expired parent may have a new process at the same PID.
+                let Some(node) = self.tree.get(&identity) else {
+                    break;
+                };
                 chain.push(format!("{} ({})", node.comm, current));
                 if node.ppid == 0 || node.ppid == current {
                     break;
                 }
                 current = node.ppid;
+                key = node.parent;
             } else {
                 // Try to read from /proc as fallback (read-only, no cache mutation)
                 #[cfg(target_os = "linux")]
@@ -193,9 +224,17 @@ mod tests {
         let start = Instant::now();
         let mut tree = webshell_tree(start);
         tree.mark_exited_at(SHELL, start);
-        tree.mark_exited_at(DROPPER, start + EXITED_TTL + Duration::from_secs(1));
-        assert!(!tree.tree.contains_key(&SHELL));
-        assert!(tree.tree.contains_key(&DROPPER));
+        tree.mark_exited_at(DROPPER, start + EXITED_TTL - Duration::from_secs(1));
+        assert_eq!(tree.get_ancestry(DROPPER)[2], "sh (5000002)");
+        tree.record_at(
+            ROOT,
+            0,
+            "systemd",
+            start + EXITED_TTL + Duration::from_secs(1),
+        );
+        assert_eq!(tree.get_ancestry(DROPPER), ["kworkerd (5000003)"]);
+        assert!(!tree.latest.contains_key(&SHELL));
+        assert!(tree.latest.contains_key(&DROPPER));
     }
 
     #[test]
@@ -204,7 +243,15 @@ mod tests {
         let mut tree = webshell_tree(start);
         tree.mark_exited_at(SHELL, start);
         tree.record_at(SHELL, ROOT, "cron", start + Duration::from_secs(1));
-        tree.mark_exited_at(DROPPER, start + EXITED_TTL + Duration::from_secs(1));
+        tree.mark_exited_at(DROPPER, start + EXITED_TTL - Duration::from_secs(1));
+        assert_eq!(tree.get_ancestry(DROPPER)[2], "sh (5000002)");
+        tree.record_at(
+            ROOT,
+            0,
+            "systemd",
+            start + EXITED_TTL + Duration::from_secs(1),
+        );
+        assert_eq!(tree.get_ancestry(DROPPER), ["kworkerd (5000003)"]);
         assert_eq!(
             tree.get_ancestry(SHELL),
             ["systemd (5000000)", "cron (5000002)"]
@@ -219,11 +266,11 @@ mod tests {
         tree.record_at(WEB, ROOT, "b", now);
         tree.mark_exited_at(ROOT, now);
         tree.record_at(SHELL, WEB, "c", now);
-        assert!(!tree.tree.contains_key(&ROOT));
-        assert!(tree.tree.contains_key(&SHELL));
+        assert!(!tree.latest.contains_key(&ROOT));
+        assert!(tree.latest.contains_key(&SHELL));
 
         tree.record_at(DROPPER, SHELL, "d", now);
-        assert!(!tree.tree.contains_key(&DROPPER));
+        assert!(!tree.latest.contains_key(&DROPPER));
         assert_eq!(tree.tree.len(), 2);
     }
 }
